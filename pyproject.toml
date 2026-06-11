@@ -1,0 +1,6 @@
+[project]
+name = "dd-inspector"
+version = "0.1.0"
+description = "MCP server for Zoho Books data-dictionary schema lookups"
+requires-python = ">=3.10"
+dependencies = ["fastmcp>=2.0"]
