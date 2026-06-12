@@ -30,6 +30,8 @@ GENERIC_DIRS = {"conf", "WEB-INF", "product_package", "webapp", "webapps"}
 MAX_LIST = 25
 MAX_COL_HITS = 40
 MAX_RELATIONS = 30
+# column name suffixes that commonly indicate a FK reference
+FK_HINT_SUFFIXES = ("id", "code", "no", "key", "num", "ref")
 
 
 @dataclass
@@ -265,13 +267,15 @@ class DDIndex:
             cands = [t for t in cands if t.namespace.lower() == namespace.lower()]
         return cands
 
-    def find_table(self, pattern: str) -> str:
+    def find_table(self, pattern: str, namespace: str = "") -> str:
         self.refresh()
         p = pattern.lower().strip()
-        hits = [t for tl in self.tables.values() for t in tl if p in t.name.lower()]
+        ns = namespace.lower().strip()
+        hits = [t for tl in self.tables.values() for t in tl
+                if p in t.name.lower() and (not ns or ns in t.namespace.lower())]
         hits.sort(key=lambda t: (len(t.name), t.name))
         if not hits:
-            return f"no table matching '{pattern}'"
+            return f"no table matching '{pattern}'" + (f" in namespace '{namespace}'" if namespace else "")
         out = [f"{t.name} [{t.namespace}] {t.repo} ({len(t.columns)} cols)"
                for t in hits[:MAX_LIST]]
         if len(hits) > MAX_LIST:
@@ -315,7 +319,7 @@ class DDIndex:
             lines.append("uk: " + "; ".join(f"{n}({','.join(cs)})" for n, cs in t.uks))
         return "\n".join(lines)
 
-    def find_column(self, pattern: str, table_pattern: str = "") -> str:
+    def find_column(self, pattern: str, table_pattern: str = "", pk_only: bool = False) -> str:
         self.refresh()
         p = pattern.lower().strip()
         tp = table_pattern.lower().strip()
@@ -325,13 +329,20 @@ class DDIndex:
                 for tn in tnames:
                     if tp and tp not in tn.lower():
                         continue
+                    if pk_only:
+                        tlist = self.tables.get(tn.lower())
+                        if not tlist:
+                            continue
+                        col_obj = next((c for c in tlist[0].columns if c.name.lower() == cname), None)
+                        if not col_obj or col_obj.name not in tlist[0].pk:
+                            continue
                     hits.append((tn, cname))
         hits.sort()
         if not hits:
             if tp and any(p in c for c in self.col_index):
                 return (f"column matching '{pattern}' exists, but not in tables "
                         f"matching '{table_pattern}'. Retry without table_pattern.")
-            return f"no column matching '{pattern}'"
+            return f"no column matching '{pattern}'" + (" as PK" if pk_only else "")
         out = []
         for tn, cn in hits[:MAX_COL_HITS]:
             t = self.tables[tn.lower()][0]
@@ -341,7 +352,7 @@ class DDIndex:
             out.append(f"(+{len(hits) - MAX_COL_HITS} more, refine pattern)")
         return "\n".join(out)
 
-    def table_relations(self, table: str, direction: str = "both") -> str:
+    def table_relations(self, table: str, direction: str = "both", limit: int = MAX_RELATIONS) -> str:
         self.refresh()
         cands = self._lookup(table)
         if not cands:
@@ -352,17 +363,17 @@ class DDIndex:
             outs = [f"  -> {fk.name + ': ' if fk.name else ''}{fk.brief()}"
                     for fk in t.fks]
             lines.append(f"references ({len(outs)}):")
-            lines += outs[:MAX_RELATIONS]
-            if len(outs) > MAX_RELATIONS:
-                lines.append(f"  (+{len(outs) - MAX_RELATIONS} more)")
+            lines += outs[:limit]
+            if len(outs) > limit:
+                lines.append(f"  (+{len(outs) - limit} more)")
         if direction in ("in", "both"):
             # divergent table copies can register the same FK twice -> dedupe
             ins = list(dict.fromkeys(self.refs_in.get(t.name.lower(), [])))
             lines.append(f"referenced-by ({len(ins)}):")
             lines += [f"  <- {src}: {name + ': ' if name else ''}{brief}"
-                      for src, name, brief in ins[:MAX_RELATIONS]]
-            if len(ins) > MAX_RELATIONS:
-                lines.append(f"  (+{len(ins) - MAX_RELATIONS} more)")
+                      for src, name, brief in ins[:limit]]
+            if len(ins) > limit:
+                lines.append(f"  (+{len(ins) - limit} more)")
         return "\n".join(lines)
 
     def stats(self) -> str:
@@ -383,6 +394,174 @@ class DDIndex:
             lines += [f"  {e}" for e in self.parse_errors[:10]]
         return "\n".join(lines)
 
+    def column_conventions(self, column_name: str) -> str:
+        self.refresh()
+        p = column_name.lower().strip()
+        tnames = self.col_index.get(p, set())
+        if not tnames:
+            return f"column '{column_name}' not found in any table"
+        type_groups: dict = {}
+        pk_tables = []
+        for tn in tnames:
+            tlist = self.tables.get(tn.lower())
+            if not tlist:
+                continue
+            t = tlist[0]
+            col = next((c for c in t.columns if c.name.lower() == p), None)
+            if not col:
+                continue
+            is_pk = col.name in t.pk
+            sig = col.brief() + (" PK" if is_pk else "")
+            type_groups.setdefault(sig, []).append(tn)
+            if is_pk:
+                pk_tables.append(tn)
+        lines = [f"'{column_name}' — {len(tnames)} tables:"]
+        for sig, tables in sorted(type_groups.items(), key=lambda x: -len(x[1])):
+            shown = ", ".join(sorted(tables)[:6])
+            more = f" (+{len(tables)-6} more)" if len(tables) > 6 else ""
+            lines.append(f"  {sig:<40} {len(tables):>3}x  e.g. {shown}{more}")
+        if pk_tables:
+            lines.append(f"PK in: {', '.join(sorted(pk_tables))}")
+        return "\n".join(lines)
+
+    def design_table(self, columns: str) -> str:
+        self.refresh()
+        import json as _json
+        col_names = []
+        try:
+            parsed = _json.loads(columns)
+            if isinstance(parsed, list):
+                col_names = [
+                    (item.get("name", "") if isinstance(item, dict) else str(item)).strip()
+                    for item in parsed
+                ]
+        except (_json.JSONDecodeError, ValueError, KeyError):
+            col_names = [c.strip() for c in columns.split(",") if c.strip()]
+        if not col_names:
+            return "no columns provided — pass comma-separated names or a JSON array"
+        lines = ["Table design suggestions:"]
+        for col_name in col_names:
+            p = col_name.lower()
+            tnames = self.col_index.get(p, set())
+            lines.append(f"\n  {col_name}")
+            if not tnames:
+                lines.append("    no existing convention — new column")
+                continue
+            pk_tables = []
+            type_dist: dict = {}
+            for tn in tnames:
+                tlist = self.tables.get(tn.lower())
+                if not tlist:
+                    continue
+                t = tlist[0]
+                col = next((c for c in t.columns if c.name.lower() == p), None)
+                if not col:
+                    continue
+                sig = col.dtype + (f"({col.size})" if col.size else "")
+                if not col.nullable:
+                    sig += " NN"
+                type_dist[sig] = type_dist.get(sig, 0) + 1
+                if col.name in t.pk:
+                    pk_tables.append((tn, col))
+            if pk_tables:
+                for ref_table, ref_col in pk_tables[:3]:
+                    lines.append(f"    FK candidate → {ref_table}.{ref_col.name} (PK, {ref_col.brief()})")
+                if len(pk_tables) > 3:
+                    lines.append(f"    (+{len(pk_tables)-3} more PK tables)")
+            else:
+                lines.append("    no PK match found — verify if FK is needed")
+            if type_dist:
+                top = max(type_dist, key=type_dist.__getitem__)
+                pct = type_dist[top] * 100 // len(tnames)
+                lines.append(f"    convention: {top} ({pct}% across {len(tnames)} tables)")
+        return "\n".join(lines)
+
+    def find_similar_tables(self, columns: str) -> str:
+        self.refresh()
+        col_names = {c.strip().lower() for c in columns.split(",") if c.strip()}
+        if not col_names:
+            return "no columns provided"
+        scores: dict = {}
+        for tname_lower, tlist in self.tables.items():
+            t = tlist[0]
+            t_cols = {c.name.lower() for c in t.columns}
+            overlap = col_names & t_cols
+            if overlap:
+                scores[t.name] = (len(overlap), overlap, t)
+        if not scores:
+            return "no tables share any of the proposed columns"
+        sorted_tables = sorted(scores.items(), key=lambda x: -x[1][0])
+        lines = [f"Tables by column overlap ({len(col_names)} proposed columns):"]
+        for tname, (count, overlap, t) in sorted_tables[:15]:
+            pct = count * 100 // len(col_names)
+            lines.append(
+                f"  {tname} [{t.namespace}] — {count}/{len(col_names)} ({pct}%): "
+                f"{', '.join(sorted(overlap))}"
+            )
+        if len(sorted_tables) > 15:
+            lines.append(f"(+{len(sorted_tables)-15} more)")
+        return "\n".join(lines)
+
+    def namespace_overview(self, namespace: str) -> str:
+        self.refresh()
+        ns = namespace.lower().strip()
+        tables = [t for tl in self.tables.values() for t in tl
+                  if t.namespace.lower() == ns]
+        if not tables:
+            all_ns = sorted({t.namespace for tl in self.tables.values() for t in tl})
+            close = [n for n in all_ns if ns in n.lower()]
+            if close:
+                return f"namespace '{namespace}' not found. Similar: {', '.join(close[:5])}"
+            return f"namespace '{namespace}' not found. Use dd_stats() to list repos."
+        tables.sort(key=lambda t: t.name)
+        lines = [f"namespace '{namespace}' — {len(tables)} tables:"]
+        for t in tables:
+            fk_in_count = len(self.refs_in.get(t.name.lower(), []))
+            lines.append(
+                f"  {t.name:<45} {len(t.columns):>3} cols  "
+                f"out:{len(t.fks)}  in:{fk_in_count}"
+            )
+        return "\n".join(lines)
+
+    def orphan_fk_hints(self, table: str) -> str:
+        self.refresh()
+        cands = self._lookup(table)
+        if not cands:
+            return f"table '{table}' not found. Try find_table first."
+        t = cands[0]
+        existing_fk_cols = {l for fk in t.fks for l, _ in fk.cols}
+        pk_cols = set(t.pk)
+        hints = []
+        for col in t.columns:
+            if col.name in existing_fk_cols or col.name in pk_cols:
+                continue
+            col_lower = col.name.lower()
+            if len(col_lower) < 4:
+                continue
+            if not any(col_lower.endswith(suf) for suf in FK_HINT_SUFFIXES):
+                continue
+            pk_refs = []
+            for tn in self.col_index.get(col_lower, set()):
+                if tn == t.name:
+                    continue
+                ref_tlist = self.tables.get(tn.lower())
+                if not ref_tlist:
+                    continue
+                ref_t = ref_tlist[0]
+                ref_col = next((c for c in ref_t.columns if c.name.lower() == col_lower), None)
+                if ref_col and ref_col.name in ref_t.pk:
+                    pk_refs.append(f"{ref_t.name}.{ref_col.name}")
+            hints.append((col.name, col.brief(), pk_refs))
+        if not hints:
+            return f"{t.name}: no orphan FK hints found"
+        lines = [f"{t.name} — {len(hints)} potential missing FK constraints:"]
+        for col_name, brief, pk_refs in hints:
+            if pk_refs:
+                lines.append(f"  {col_name} ({brief}) → suggest FK to: {', '.join(pk_refs[:3])}")
+            else:
+                lines.append(f"  {col_name} ({brief}) → FK-like name, no matching PK in index")
+        return "\n".join(lines)
+
 
 def main():
     if len(sys.argv) < 3:
@@ -399,6 +578,11 @@ def main():
         "column": lambda: idx.find_column(arg),
         "relations": lambda: idx.table_relations(arg),
         "stats": lambda: idx.stats(),
+        "design": lambda: idx.design_table(arg),
+        "similar": lambda: idx.find_similar_tables(arg),
+        "conventions": lambda: idx.column_conventions(arg),
+        "ns": lambda: idx.namespace_overview(arg),
+        "orphans": lambda: idx.orphan_fk_hints(arg),
     }
     print(dispatch.get(cmd, lambda: f"unknown cmd {cmd}")())
 
